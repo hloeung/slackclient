@@ -162,6 +162,36 @@ func TestSuspendWatchdogLifecycleAndHookedDialer(t *testing.T) {
 		t.Fatal("expected watchdogDone cleared after MarkAuthExpired")
 	}
 
+	// Concurrent start/stop calls serialize cleanly without leaking watchdogs.
+	var wg sync.WaitGroup
+
+	for range 4 {
+		wg.Go(func() {
+			c.startSuspendWatchdog()
+			c.stopSuspendWatchdog()
+		})
+	}
+
+	wg.Wait()
+
+	// restoreActiveWSConn restores when empty without overwriting a newer conn.
+	connA := &trackingNetConn{}
+	connB := &trackingNetConn{}
+
+	c.clearActiveWSConn()
+	c.restoreActiveWSConn(connA)
+
+	if got := c.takeActiveWSConn(); got != connA {
+		t.Fatalf("expected connA to be restored, got %#v", got)
+	}
+
+	c.setActiveWSConn(connB)
+	c.restoreActiveWSConn(connA)
+
+	if got := c.takeActiveWSConn(); got != connB {
+		t.Fatalf("expected newer connB to be preserved, got %#v", got)
+	}
+
 	// Nil activeWSConn clears suspendResetInFlight safely.
 	c.connected.Store(true)
 	c.wsConnected.Store(true)

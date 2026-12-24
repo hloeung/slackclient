@@ -48,6 +48,33 @@ func TestNewHTTPTransportAndClient(t *testing.T) {
 	}
 }
 
+type customRoundTripper struct{}
+
+func (customRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+func TestNewHTTPTransportPreservesCustomDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+
+	t.Cleanup(func() {
+		http.DefaultTransport = orig
+	})
+
+	custom := customRoundTripper{}
+	http.DefaultTransport = custom
+
+	got := newHTTPTransport()
+	if got != custom {
+		t.Fatalf("expected custom http.DefaultTransport to be preserved verbatim, got %T", got)
+	}
+
+	hc := newHTTPClient("", 0, nil, nil)
+	if hc.c.Transport != custom {
+		t.Fatalf("expected httpClient to use custom http.DefaultTransport, got %T", hc.c.Transport)
+	}
+}
+
 func TestNewWebSocketDialer(t *testing.T) {
 	tokenDialer := newWebSocketDialer("")
 	if tokenDialer.HandshakeTimeout != slackDialTimeout {

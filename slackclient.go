@@ -216,7 +216,7 @@ func (c *Client) LoginContext(ctx context.Context) error {
 
 func (c *Client) cleanupFailedLogin(rtm *slack.RTM) {
 	c.stopSuspendWatchdog()
-	c.clearActiveWSConn()
+	defer c.clearActiveWSConn()
 
 	_ = disconnectRTM(rtm)
 
@@ -349,8 +349,9 @@ func disconnectRTM(rtm *slack.RTM) error {
 
 func (c *Client) Disconnect() error {
 	c.wsConnected.Store(false)
+
 	c.stopSuspendWatchdog()
-	c.clearActiveWSConn()
+	defer c.clearActiveWSConn()
 
 	rtm := c.rtmClient()
 	if rtm == nil {

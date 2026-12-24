@@ -34,16 +34,25 @@ func (c *Client) takeActiveWSConn() net.Conn {
 	return conn
 }
 
+func (c *Client) restoreActiveWSConn(conn net.Conn) {
+	c.wsConnMu.Lock()
+	if c.activeWSConn == nil {
+		c.activeWSConn = conn
+	}
+	c.wsConnMu.Unlock()
+}
+
 func (c *Client) startSuspendWatchdog() {
-	c.stopSuspendWatchdog()
+	c.watchdogMu.Lock()
+	defer c.watchdogMu.Unlock()
+
+	c.stopSuspendWatchdogLocked()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
-	c.watchdogMu.Lock()
 	c.watchdogCancel = cancel
 	c.watchdogDone = done
-	c.watchdogMu.Unlock()
 
 	go func() {
 		defer close(done)
@@ -54,11 +63,16 @@ func (c *Client) startSuspendWatchdog() {
 
 func (c *Client) stopSuspendWatchdog() {
 	c.watchdogMu.Lock()
+	defer c.watchdogMu.Unlock()
+
+	c.stopSuspendWatchdogLocked()
+}
+
+func (c *Client) stopSuspendWatchdogLocked() {
 	cancel := c.watchdogCancel
 	done := c.watchdogDone
 	c.watchdogCancel = nil
 	c.watchdogDone = nil
-	c.watchdogMu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -118,6 +132,10 @@ func (c *Client) handleSuspendResume(ctx context.Context, wallDelta time.Duratio
 	}
 
 	if ctx.Err() != nil || !c.connected.Load() || !c.wsConnected.Load() {
+		if ctx.Err() == nil && c.connected.Load() {
+			c.restoreActiveWSConn(conn)
+		}
+
 		c.suspendResetInFlight.Store(false)
 
 		return
