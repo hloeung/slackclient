@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -171,10 +172,9 @@ func (c *Client) LoginContext(ctx context.Context) error {
 		slack.OptionHTTPClient(hc),
 	}
 
-	var rtmOpts []slack.RTMOption
-
-	if cookie != "" {
-		rtmOpts = append(rtmOpts, slack.RTMOptionDialer(newCookieDialer(cookie)))
+	rtmOpts := []slack.RTMOption{
+		slack.RTMOptionPingInterval(rtmPingInterval),
+		slack.RTMOptionDialer(newWebSocketDialer(cookie)),
 	}
 
 	sc := slack.New(token, opts...)
@@ -600,7 +600,42 @@ func passwordToTokenAndCookie(p string) (string, string, error) {
 	}
 }
 
-const defaultHTTPTimeout = 30 * time.Second
+const (
+	defaultHTTPTimeout   = 30 * time.Second
+	slackDialTimeout     = 15 * time.Second
+	slackKeepAlive       = 30 * time.Second
+	slackIdleConnTimeout = 120 * time.Second
+	slackH2SendPing      = 45 * time.Second
+	slackH2PingTimeout   = 15 * time.Second
+	rtmPingInterval      = 15 * time.Second
+)
+
+func newHTTPTransport() http.RoundTripper {
+	// Preserve non-*http.Transport overrides (e.g. test host-rewriting RoundTrippers).
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+
+	tr := base.Clone()
+	tr.Proxy = http.ProxyFromEnvironment
+	tr.DialContext = (&net.Dialer{
+		Timeout:   slackDialTimeout,
+		KeepAlive: slackKeepAlive,
+	}).DialContext
+	tr.ForceAttemptHTTP2 = true
+	tr.MaxIdleConns = 100
+	tr.MaxIdleConnsPerHost = 10
+	tr.IdleConnTimeout = slackIdleConnTimeout
+	tr.TLSHandshakeTimeout = slackDialTimeout
+	tr.ExpectContinueTimeout = time.Second
+	tr.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: slackH2SendPing,
+		PingTimeout:     slackH2PingTimeout,
+	}
+
+	return tr
+}
 
 func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logrus.Entry) *httpClient {
 	if timeout <= 0 {
@@ -609,7 +644,8 @@ func newHTTPClient(cookie string, timeout time.Duration, logger, apiLogger *logr
 
 	return &httpClient{
 		c: http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: newHTTPTransport(),
 		},
 		cookie:    cookie,
 		logger:    logger,
@@ -655,17 +691,25 @@ func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func newCookieDialer(cookie string) *websocket.Dialer {
-	val := strings.TrimSuffix(strings.TrimPrefix(cookie, "d="), ";")
+func newWebSocketDialer(cookie string) *websocket.Dialer {
 	dialer := *websocket.DefaultDialer
-	dialer.Jar = &staticCookieJar{
-		cookies: []*http.Cookie{{
-			Name:     "d",
-			Value:    val,
-			Secure:   true,
-			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
-		}},
+	dialer.HandshakeTimeout = slackDialTimeout
+	dialer.NetDialContext = (&net.Dialer{
+		Timeout:   slackDialTimeout,
+		KeepAlive: slackKeepAlive,
+	}).DialContext
+
+	if cookie != "" {
+		val := strings.TrimSuffix(strings.TrimPrefix(cookie, "d="), ";")
+		dialer.Jar = &staticCookieJar{
+			cookies: []*http.Cookie{{
+				Name:     "d",
+				Value:    val,
+				Secure:   true,
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			}},
+		}
 	}
 
 	return &dialer
