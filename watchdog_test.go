@@ -2,31 +2,32 @@ package slackclient
 
 import (
 	"context"
-	"net"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/slack-go/slack"
 )
 
-type trackingNetConn struct {
-	net.Conn
+func assertSuspendDisconnect(t *testing.T, ch <-chan slack.RTMEvent) {
+	t.Helper()
 
-	closed atomic.Int32
-	ch     chan struct{}
+	disc := waitForRTMEvent[*slack.DisconnectedEvent](t, ch, 2*time.Second)
+	if disc.Intentional || !errors.Is(disc.Cause, errSuspendResume) {
+		t.Fatalf("expected errSuspendResume disconnect, got intentional=%v cause=%v", disc.Intentional, disc.Cause)
+	}
 }
 
-func (c *trackingNetConn) Close() error {
-	c.closed.Add(1)
+func assertConnectedCount(t *testing.T, ch <-chan slack.RTMEvent, want int) {
+	t.Helper()
 
-	if c.ch != nil {
-		select {
-		case c.ch <- struct{}{}:
-		default:
-		}
+	conn := waitForRTMEvent[*slack.ConnectedEvent](t, ch, 2*time.Second)
+	if conn.ConnectionCount != want {
+		t.Fatalf("expected ConnectionCount=%d, got %d", want, conn.ConnectionCount)
 	}
-
-	return nil
 }
 
 func TestSuspendWatchdogLoop(t *testing.T) {
@@ -56,13 +57,41 @@ func TestSuspendWatchdogLoop(t *testing.T) {
 		<-nowCalled
 	}
 
+	wsURL, connCount := newTestWSServer(t, func(conn *websocket.Conn, _ int) {
+		respondToPings(conn)
+	})
+
+	var (
+		idleClosed atomic.Int32
+		gateConn2  = make(chan struct{})
+		connectNum atomic.Int32
+	)
+
+	rtm := newTestRTM(wsURL, func(ctx context.Context) (*slack.Info, string, error) {
+		if connectNum.Add(1) == 2 {
+			select {
+			case <-gateConn2:
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			}
+		}
+
+		return &slack.Info{Team: &slack.Team{ID: "T1", Name: "TestTeam"}}, wsURL, nil
+	})
+	rtm.pingInterval = 50 * time.Millisecond
+	rtm.deadmanTimeout = 300 * time.Millisecond
+	rtm.closeIdleHTTP = func() { idleClosed.Add(1) }
+
 	c := New(Credentials{})
+	c.rtm = rtm
 	c.connected.Store(true)
 	c.wsConnected.Store(true)
 
-	closeCh := make(chan struct{}, 4)
-	conn1 := &trackingNetConn{ch: closeCh}
-	c.setActiveWSConn(conn1)
+	go rtm.run()
+
+	t.Cleanup(func() { _ = c.Disconnect() })
+
+	waitForRTMEvent[*slack.ConnectedEvent](t, rtm.incomingEvents, 2*time.Second)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	tickCh := make(chan time.Time)
@@ -77,60 +106,57 @@ func TestSuspendWatchdogLoop(t *testing.T) {
 	// Wait for initial prevWall capture before advancing the fake clock.
 	<-nowCalled
 
-	// Normal tick (30s), boundary drift (45s), and backward NTP jump must not close conn.
+	// Normal tick (30s), boundary drift (45s), and backward NTP jump must not reconnect.
 	step(tickCh, 30*time.Second)
 	step(tickCh, 45*time.Second)
 	step(tickCh, -5*time.Minute)
 	step(tickCh, 30*time.Second)
 
-	if conn1.closed.Load() != 0 {
-		t.Fatalf("expected 0 closes for normal/backward ticks, got %d", conn1.closed.Load())
+	if connCount.Load() != 1 || idleClosed.Load() != 0 {
+		t.Fatalf("expected 0 reconnects for normal/backward ticks, conns=%d idleClosed=%d", connCount.Load(), idleClosed.Load())
 	}
 
-	// Forward jump >45s closes the active WebSocket net.Conn to trigger slack-go reconnect.
+	// Forward jump >45s evicts idle HTTP sockets and forces reconnect with errSuspendResume.
 	step(tickCh, 2*time.Minute)
 
-	select {
-	case <-closeCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for suspend/resume socket close")
+	assertSuspendDisconnect(t, rtm.incomingEvents)
+
+	if idleClosed.Load() != 1 {
+		t.Fatalf("expected closeIdleHTTP called once, got %d", idleClosed.Load())
 	}
 
-	if conn1.closed.Load() != 1 {
-		t.Fatalf("expected conn1 closed once, got %d", conn1.closed.Load())
-	}
-
-	// Subsequent jump while reconnect is in flight is deduplicated.
+	// Subsequent jump while reconnect is in flight (activeConn == nil) is deduplicated.
 	step(tickCh, 2*time.Minute)
 
-	if conn1.closed.Load() != 1 {
-		t.Fatalf("expected conn1 still closed once, got %d", conn1.closed.Load())
+	if idleClosed.Load() != 1 {
+		t.Fatalf("expected duplicate jump deduplicated while reconnecting, idleClosed=%d", idleClosed.Load())
 	}
 
-	// Jump while disconnected does not close a freshly tracked conn or leave guard set.
-	conn2 := &trackingNetConn{ch: closeCh}
-
+	// Release Conn 2 and confirm jump while wsConnected=false leaves Conn 2 untouched.
 	c.SetWSConnected(false)
-	c.setActiveWSConn(conn2)
+	close(gateConn2)
+
+	assertConnectedCount(t, rtm.incomingEvents, 1)
+
 	step(tickCh, 2*time.Minute)
 
-	if conn2.closed.Load() != 0 {
-		t.Fatalf("expected conn2 untouched while wsConnected=false, got %d", conn2.closed.Load())
+	if idleClosed.Load() != 1 || connCount.Load() != 2 {
+		t.Fatalf("expected Conn 2 untouched while wsConnected=false, conns=%d idleClosed=%d", connCount.Load(), idleClosed.Load())
 	}
 
-	// Once reconnected, a subsequent suspend/resume closes conn2.
+	// Once reconnected, a subsequent suspend/resume forces reconnect to Conn 3.
 	c.SetWSConnected(true)
 	step(tickCh, 2*time.Minute)
 
-	select {
-	case <-closeCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for second suspend/resume socket close")
+	assertSuspendDisconnect(t, rtm.incomingEvents)
+	assertConnectedCount(t, rtm.incomingEvents, 2)
+
+	if idleClosed.Load() != 2 {
+		t.Fatalf("expected closeIdleHTTP called twice, got %d", idleClosed.Load())
 	}
 
-	if conn2.closed.Load() != 1 {
-		t.Fatalf("expected conn2 closed once, got %d", conn2.closed.Load())
-	}
+	// Conn 3 stays healthy and answers pings.
+	waitForRTMEvent[*slack.LatencyReport](t, rtm.incomingEvents, 2*time.Second)
 
 	cancel()
 
@@ -141,7 +167,7 @@ func TestSuspendWatchdogLoop(t *testing.T) {
 	}
 }
 
-func TestSuspendWatchdogLifecycleAndHookedDialer(t *testing.T) {
+func TestSuspendWatchdogLifecycle(t *testing.T) {
 	c := New(Credentials{})
 	c.startSuspendWatchdog()
 
@@ -174,60 +200,16 @@ func TestSuspendWatchdogLifecycleAndHookedDialer(t *testing.T) {
 
 	wg.Wait()
 
-	// restoreActiveWSConn restores when empty without overwriting a newer conn.
-	connA := &trackingNetConn{}
-	connB := &trackingNetConn{}
-
-	c.clearActiveWSConn()
-	c.restoreActiveWSConn(connA)
-
-	if got := c.takeActiveWSConn(); got != connA {
-		t.Fatalf("expected connA to be restored, got %#v", got)
-	}
-
-	c.setActiveWSConn(connB)
-	c.restoreActiveWSConn(connA)
-
-	if got := c.takeActiveWSConn(); got != connB {
-		t.Fatalf("expected newer connB to be preserved, got %#v", got)
-	}
-
-	// Nil activeWSConn clears suspendResetInFlight safely.
+	// handleSuspendResume is a safe no-op when rtm or activeConn is nil.
 	c.connected.Store(true)
 	c.wsConnected.Store(true)
 	c.handleSuspendResume(t.Context(), 2*time.Minute)
 
-	if c.suspendResetInFlight.Load() {
-		t.Fatal("suspendResetInFlight must be cleared when no activeWSConn is tracked")
-	}
+	rtm := newTestRTM("", nil)
+	c.rtm = rtm
+	c.handleSuspendResume(t.Context(), 2*time.Minute)
 
-	// Hooked dialer invokes onDial with the newly dialed TCP connection.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	go func() {
-		conn, acceptErr := ln.Accept()
-		if acceptErr == nil {
-			_ = conn.Close()
-		}
-	}()
-
-	var dialed net.Conn
-
-	d := newWebSocketDialerWithHook("", func(conn net.Conn) {
-		dialed = conn
-	})
-
-	conn, err := d.NetDialContext(t.Context(), "tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	if dialed != conn {
-		t.Fatal("expected onDial hook to receive dialed net.Conn")
+	if rtm.forceReconnect(errSuspendResume, nil) {
+		t.Fatal("expected forceReconnect=false when no activeConn is registered")
 	}
 }
