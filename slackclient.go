@@ -82,6 +82,13 @@ type Client struct {
 
 	initialChannelsLogged atomic.Bool
 
+	wsConnMu             sync.Mutex
+	activeWSConn         net.Conn
+	watchdogMu           sync.Mutex
+	watchdogCancel       context.CancelFunc
+	watchdogDone         chan struct{}
+	suspendResetInFlight atomic.Bool
+
 	logger        *logrus.Entry
 	rootLogger    *logrus.Logger
 	apiLogger     *logrus.Entry
@@ -174,7 +181,7 @@ func (c *Client) LoginContext(ctx context.Context) error {
 
 	rtmOpts := []slack.RTMOption{
 		slack.RTMOptionPingInterval(rtmPingInterval),
-		slack.RTMOptionDialer(newWebSocketDialer(cookie)),
+		slack.RTMOptionDialer(newWebSocketDialerWithHook(cookie, c.setActiveWSConn)),
 	}
 
 	sc := slack.New(token, opts...)
@@ -200,11 +207,17 @@ func (c *Client) LoginContext(ctx context.Context) error {
 
 	c.connected.Store(true)
 	c.wsConnected.Store(true)
+	c.suspendResetInFlight.Store(false)
+	//nolint:contextcheck // Watchdog lives for the session until Disconnect/Logout, not LoginContext's dial timeout.
+	c.startSuspendWatchdog()
 
 	return nil
 }
 
 func (c *Client) cleanupFailedLogin(rtm *slack.RTM) {
+	c.stopSuspendWatchdog()
+	c.clearActiveWSConn()
+
 	_ = disconnectRTM(rtm)
 
 	c.Lock()
@@ -336,6 +349,8 @@ func disconnectRTM(rtm *slack.RTM) error {
 
 func (c *Client) Disconnect() error {
 	c.wsConnected.Store(false)
+	c.stopSuspendWatchdog()
+	c.clearActiveWSConn()
 
 	rtm := c.rtmClient()
 	if rtm == nil {
@@ -389,12 +404,15 @@ func (c *Client) Connected() bool {
 // fail fast while disconnected or reconnecting instead of filling outgoingMessages.
 func (c *Client) SetWSConnected(connected bool) {
 	c.wsConnected.Store(connected)
+	c.suspendResetInFlight.Store(false)
 }
 
 // MarkAuthExpired marks the session and WebSocket disconnected after InvalidAuthEvent.
 func (c *Client) MarkAuthExpired() {
 	c.wsConnected.Store(false)
 	c.connected.Store(false)
+	c.stopSuspendWatchdog()
+	c.clearActiveWSConn()
 }
 
 func (c *Client) NotifyPong() {
@@ -692,12 +710,25 @@ func (hc *httpClient) Do(req *http.Request) (*http.Response, error) {
 }
 
 func newWebSocketDialer(cookie string) *websocket.Dialer {
-	dialer := *websocket.DefaultDialer
-	dialer.HandshakeTimeout = slackDialTimeout
-	dialer.NetDialContext = (&net.Dialer{
+	return newWebSocketDialerWithHook(cookie, nil)
+}
+
+func newWebSocketDialerWithHook(cookie string, onDial func(net.Conn)) *websocket.Dialer {
+	baseDialer := &net.Dialer{
 		Timeout:   slackDialTimeout,
 		KeepAlive: slackKeepAlive,
-	}).DialContext
+	}
+
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = slackDialTimeout
+	dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDialer.DialContext(ctx, network, addr)
+		if err == nil && conn != nil && onDial != nil {
+			onDial(conn)
+		}
+
+		return conn, err
+	}
 
 	if cookie != "" {
 		val := strings.TrimSuffix(strings.TrimPrefix(cookie, "d="), ";")
